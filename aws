@@ -1,0 +1,468 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# aws — MiniAWS wrapper with real AWS syntax.
+
+# Remember where the user was BEFORE we change directory
+ORIG_PWD="$PWD"
+
+cd /data/data/com.termux/files/home/master/PRACTICALS/02-networking/miniaws
+
+# Helper: convert a relative file path to absolute (using ORIG_PWD)
+# This makes commands behave like real AWS CLI (which doesn't change dir)
+abs_path() {
+  case "$1" in
+    /*) echo "$1" ;;                    # already absolute
+    s3://*|http://*|https://*) echo "$1" ;;   # not a file path
+    *) echo "$ORIG_PWD/$1" ;;           # make absolute
+  esac
+}
+
+SERVICE="$1"
+
+# --- Version ---
+if [ "$SERVICE" = "--version" ] || [ "$SERVICE" = "-v" ]; then
+  echo "aws-cli/2.13.0 (miniaws/1.0) Python/3.11.4 Linux"
+  exit 0
+fi
+
+# --- Main help ---
+if [ -z "$SERVICE" ] || [ "$SERVICE" = "help" ] || [ "$SERVICE" = "--help" ] || [ "$SERVICE" = "-h" ]; then
+  cat << 'HELPTEXT'
+AWS()                                                              AWS()
+
+NAME
+       aws - MiniAWS command line interface
+
+DESCRIPTION
+       A local teaching implementation of the AWS CLI.
+       Use this to practice real AWS commands safely.
+
+AVAILABLE SERVICES
+       ec2              Amazon Elastic Compute Cloud
+       s3               Amazon Simple Storage Service
+       iam              AWS Identity and Access Management
+       cloudwatch       Amazon CloudWatch
+       cloudformation   AWS CloudFormation
+       sts              AWS Security Token Service
+       configure        Set up your AWS credentials
+       lambda           AWS Lambda (serverless functions)
+       dynamodb         Amazon DynamoDB (NoSQL database)
+       billing          Show simulated cost summary
+
+USAGE
+       aws <service> <command> [options]
+
+       For help on a specific service:
+         aws ec2 help
+         aws s3 help
+         aws iam help
+
+       For version:
+         aws --version
+HELPTEXT
+  exit 0
+fi
+
+ACTION="$2"
+shift 2 2>/dev/null
+
+# Extract --region and --output overrides from remaining args
+REGION_OVERRIDE=""
+OUTPUT_OVERRIDE="json"
+NEW_ARGS=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --region)
+      REGION_OVERRIDE="$2"
+      # Also pass --region through to Python for filtering
+      NEW_ARGS+=("--region" "$2")
+      shift 2
+      ;;
+    --region=*)
+      REGION_OVERRIDE="${1#--region=}"
+      NEW_ARGS+=("--region" "$REGION_OVERRIDE")
+      shift
+      ;;
+    --output)
+      OUTPUT_OVERRIDE="$2"
+      NEW_ARGS+=("--output" "$2")
+      shift 2
+      ;;
+    --output=*)
+      OUTPUT_OVERRIDE="${1#--output=}"
+      NEW_ARGS+=("--output" "${1#--output=}")
+      shift
+      ;;
+    --endpoint-url)
+      shift 2
+      ;;
+    --endpoint-url=*)
+      shift
+      ;;
+    --debug|--no-verify-ssl|--no-paginate|--no-sign-request)
+      shift
+      ;;
+    *)
+      NEW_ARGS+=("$1")
+      shift
+      ;;
+  esac
+done
+
+# Set overrides as environment variables for Python code
+# Ensure --output json is always forwarded to cli.py when no explicit
+# --output flag was given (matches real AWS CLI v2 default behavior).
+HAS_OUTPUT=""
+for arg in "${NEW_ARGS[@]}"; do
+  case "$arg" in
+    --output|--output=*) HAS_OUTPUT="yes"; break ;;
+  esac
+done
+if [ -z "$HAS_OUTPUT" ]; then
+  NEW_ARGS+=("--output" "json")
+fi
+
+if [ -n "$REGION_OVERRIDE" ]; then
+  export MINIAWS_REGION_OVERRIDE="$REGION_OVERRIDE"
+fi
+if [ -n "$OUTPUT_OVERRIDE" ]; then
+  export MINIAWS_OUTPUT_OVERRIDE="$OUTPUT_OVERRIDE"
+fi
+
+# Restore positional args (only ones we did not consume)
+if [ ${#NEW_ARGS[@]} -gt 0 ]; then
+  set -- "${NEW_ARGS[@]}"
+else
+  set --
+fi
+# Service-level help? If ACTION is "help" (or empty), show service help.
+if [ "$ACTION" = "help" ] || [ -z "$ACTION" ]; then
+  python3 -c "
+import sys
+sys.path.insert(0, '$PWD')
+from core import help_text
+service = '$SERVICE'
+# Find all keys that start with this service
+lines = []
+prefix = service + ' '
+for key in sorted(help_text.HELP.keys()):
+    if key.startswith(prefix):
+        lines.append('   ' + key[len(prefix):])
+if not lines:
+    print(f'No commands registered for service: {service}')
+    sys.exit(1)
+print(f'{service.upper()} commands:')
+print()
+for line in lines:
+    print(line)
+print()
+print(f'For details: aws {service} <command> --help')
+"
+  exit $?
+fi
+
+# Per-command help? If --help or -h is in the remaining args, show help and exit.
+for arg in "$@"; do
+  if [ "$arg" = "--help" ] || [ "$arg" = "-h" ]; then
+    KEY="${SERVICE} ${ACTION}"
+    python3 -c "
+import sys
+sys.path.insert(0, '$PWD')
+from core import help_text
+key = '$KEY'
+help_text_str = help_text.HELP.get(key)
+if help_text_str:
+    print(help_text_str)
+else:
+    print(f'No help available for: {key}')
+    print()
+    print('Try: aws help     (for top-level help)')
+    sys.exit(1)
+"
+    exit $?
+  fi
+done
+
+# Billing hook: charge for expensive actions
+case "$SERVICE/$ACTION" in
+  ec2/run-instances)
+    # Find --type and charge accordingly
+    CHARGE_TYPE="t3.micro"
+    for a in "$@"; do
+      case "$a" in
+        --type=*) CHARGE_TYPE="${a#--type=}" ;;
+      esac
+    done
+    python3 "$PWD/lib/billing_bridge.py" ec2 >/dev/null 2>&1 || true
+    ;;
+  ec2/create-nat-gateway)
+    python3 "$PWD/lib/billing_bridge.py" nat >/dev/null 2>&1 || true
+    ;;
+  ec2/create-internet-gateway)
+    python3 "$PWD/lib/billing_bridge.py" igw >/dev/null 2>&1 || true
+    ;;
+  s3/cp)
+    python3 "$PWD/lib/billing.py" charge "s3.upload" 1 >/dev/null 2>&1 || true
+    ;;
+  lambda/invoke)
+    python3 "$PWD/lib/billing.py" charge "lambda.invoke" 1 >/dev/null 2>&1 || true
+    ;;
+  dynamodb/put-item)
+    python3 "$PWD/lib/billing.py" charge "dynamodb.write" 1 >/dev/null 2>&1 || true
+    ;;
+esac
+
+# JSON output mode? Route to json_output.py for supported commands.
+# IMPORTANT: if --query is present, fall through to cli.py (which uses jmespath).
+if [ "$MINIAWS_OUTPUT_OVERRIDE" = "json" ]; then
+  HAS_QUERY=""
+  for arg in "$@"; do
+    case "$arg" in
+      --query|--query=*) HAS_QUERY="yes"; break ;;
+    esac
+  done
+
+  if [ -z "$HAS_QUERY" ]; then
+    JSON_KEY=""
+    case "$SERVICE/$ACTION" in
+      s3/ls)                             JSON_KEY="list-buckets" ;;
+      iam/list-users)                    JSON_KEY="list-users" ;;
+      cloudwatch/list-alarms)            JSON_KEY="list-alarms" ;;
+    esac
+    if [ -n "$JSON_KEY" ]; then
+      python "$PWD/lib/json_output.py" "$JSON_KEY"
+      exit $?
+    fi
+  fi
+  # --query present → fall through to cli.py
+fi
+
+case "$SERVICE" in
+  dynamodb)
+    case "$ACTION" in
+      create-table)  python dynamodb_cli.py create-table "$@" ;;
+      list-tables)   python dynamodb_cli.py list-tables "$@" ;;
+      delete-table)  python dynamodb_cli.py delete-table "$@" ;;
+      put-item)      python dynamodb_cli.py put-item "$@" ;;
+      get-item)      python dynamodb_cli.py get-item "$@" ;;
+      delete-item)   python dynamodb_cli.py delete-item "$@" ;;
+      scan)          python dynamodb_cli.py scan "$@" ;;
+      *)
+        echo "❌ aws dynamodb: unknown command: $ACTION"
+        echo "Try: create-table, list-tables, delete-table, put-item,"
+        echo "     get-item, delete-item, scan"
+        exit 1
+        ;;
+    esac
+    ;;
+  lambda)
+    case "$ACTION" in
+      create-function)   python lambda_cli.py create "$@" ;;
+      list-functions)    python lambda_cli.py list "$@" ;;
+      invoke)            python lambda_cli.py invoke "$@" ;;
+      delete-function)   python lambda_cli.py delete "$@" ;;
+      *)
+        echo "❌ aws lambda: unknown command: $ACTION"
+        echo "Try: create-function, list-functions, invoke, delete-function"
+        exit 1
+        ;;
+    esac
+    ;;
+  billing)
+    case "$ACTION" in
+      show)   python "$PWD/lib/billing.py" show ;;
+      total)  python "$PWD/lib/billing.py" total ;;
+      reset)  python "$PWD/lib/billing.py" reset ;;
+      "")     python "$PWD/lib/billing.py" show ;;
+      *)      python "$PWD/lib/billing.py" "$ACTION" ;;
+    esac
+    exit $?
+    ;;
+  ec2)
+    case "$ACTION" in
+      describe-images|describe-instance-types|describe-key-pairs|describe-volumes)
+        python ec2_describe.py "$ACTION" "$@"
+        exit $?
+        ;;
+    esac
+    case "$ACTION" in
+      describe-vpcs)               python vpc_cli.py describe-vpcs "$@" ;;
+      create-vpc)                  python vpc_cli.py create-vpc "$@" ;;
+      delete-vpc)                  python vpc_cli.py delete-vpc "$@" ;;
+      describe-subnets)            python vpc_cli.py describe-subnets "$@" ;;
+      create-subnet)               python vpc_cli.py create-subnet "$@" ;;
+      delete-subnet)               python vpc_cli.py delete-subnet "$@" ;;
+      describe-internet-gateways)  python vpc_cli.py describe-internet-gateways "$@" ;;
+      create-internet-gateway)     python vpc_cli.py create-internet-gateway "$@" ;;
+      attach-internet-gateway)     python vpc_cli.py attach-internet-gateway "$@" ;;
+      detach-internet-gateway)     python vpc_cli.py detach-internet-gateway "$@" ;;
+      delete-internet-gateway)     python vpc_cli.py delete-internet-gateway "$@" ;;
+      describe-route-tables)       python vpc_cli.py describe-route-tables "$@" ;;
+      add-internet-route)          python vpc_cli.py add-internet-route "$@" ;;
+      associate-subnet)            python vpc_cli.py associate-subnet "$@" ;;
+      run-instances)               python cli.py ec2 run-instances "$@" ;;
+      describe-instances)          python cli.py ec2 describe-instances "$@" ;;
+      describe-instance)           python cli.py ec2 describe-instance "$@" ;;
+      start-instances)             python cli.py ec2 start-instances "$@" ;;
+      stop-instances)              python cli.py ec2 stop-instances "$@" ;;
+      reboot-instances)            python cli.py ec2 reboot-instances "$@" ;;
+      terminate-instances)         python cli.py ec2 terminate-instances "$@" ;;
+      create-nat-gateway)          python nat_cli.py create "$@" ;;
+      describe-nat-gateways)       python nat_cli.py list "$@" ;;
+      delete-nat-gateway)          python nat_cli.py delete "$@" ;;
+      create-route-table)          python rtb_cli.py create "$@" ;;
+      create-route)                python rtb_cli.py add-route "$@" ;;
+      delete-route)                python rtb_cli.py delete-route "$@" ;;
+      create-tags)                 python vpc_cli.py create-tags "$@" ;;
+      modify-subnet-attribute)     python vpc_cli.py modify-subnet-attribute "$@" ;;
+      associate-route-table)       python rtb_cli.py associate "$@" ;;
+      delete-route-table)          python rtb_cli.py delete "$@" ;;
+      describe-availability-zones) python az_cli.py list "$@" ;;
+      create-security-group)       python sg_cli.py create "$@" ;;
+      describe-security-groups)    python sg_cli.py list "$@" ;;
+      delete-security-group)       python sg_cli.py delete "$@" ;;
+      authorize-security-group-ingress) python sg_cli.py authorize-ingress "$@" ;;
+      revoke-security-group-ingress)    python sg_cli.py revoke-ingress "$@" ;;
+      *)
+        python cli.py ec2 "$ACTION" "$@"
+        ;;
+    esac
+    ;;
+  s3api)
+    case "$ACTION" in
+      list-buckets)    python s3api_cli.py list-buckets "$@" ;;
+      create-bucket)   python s3api_cli.py create-bucket "$@" ;;
+      list-objects)    python s3api_cli.py list-objects "$@" ;;
+      put-object)      python s3api_cli.py put-object "$@" ;;
+      delete-object)   python s3api_cli.py delete-object "$@" ;;
+      delete-bucket)   python s3api_cli.py delete-bucket "$@" ;;
+      head-bucket)     python s3api_cli.py head-bucket "$@" ;;
+      *)
+        echo "❌ aws s3api: unknown command: $ACTION"
+        echo "Try: list-buckets, create-bucket, list-objects, put-object,"
+        echo "     delete-object, delete-bucket, head-bucket"
+        exit 1
+        ;;
+    esac
+    ;;
+  s3)
+    case "$ACTION" in
+      mb)   python cli.py s3 mb "$@" ;;
+      ls)   python cli.py s3 ls "$@" ;;
+      cp)
+        # Convert relative file paths to absolute (using original dir)
+        ARGS=()
+        for arg in "$@"; do
+          case "$arg" in
+            s3://*) ARGS+=("$arg") ;;
+            /*)     ARGS+=("$arg") ;;
+            *)      ARGS+=("$(abs_path "$arg")") ;;
+          esac
+        done
+        python cli.py s3 cp "${ARGS[@]}"
+        ;;
+      rm)   python cli.py s3 rm "$@" ;;
+      rb)   python cli.py s3 rb "$@" ;;
+      sync)
+        # Convert relative local paths to absolute (using original dir)
+        ARGS=()
+        for arg in "$@"; do
+          case "$arg" in
+            s3://*) ARGS+=("$arg") ;;
+            --*)    ARGS+=("$arg") ;;
+            *)      ARGS+=("$(abs_path "$arg")") ;;
+          esac
+        done
+        python cli.py s3 sync "${ARGS[@]}"
+        ;;
+      *) echo "❌ aws s3: unknown: $ACTION"; exit 1 ;;
+    esac
+    ;;
+  iam)              python iam_cli.py "$ACTION" "$@" ;;
+  cloudwatch)       python cw_cli.py "$ACTION" "$@" ;;
+  cloudformation)   python cfn_cli.py "$ACTION" "$@" ;;
+  sts)              python sts_cli.py "$ACTION" "$@" ;;
+  configure)
+    case "$ACTION" in
+      set)
+        KEY="$1"
+        VALUE="$2"
+        if [ -z "$KEY" ] || [ -z "$VALUE" ]; then
+          echo "usage: aws configure set <key> <value>"
+          echo "  keys: region, output, aws_access_key_id, aws_secret_access_key"
+          exit 1
+        fi
+        python3 -c "
+import sys, os
+sys.path.insert(0, '$PWD')
+from core import account
+key = '$KEY'
+value = '$VALUE'
+if key in ('aws_access_key_id', 'aws_secret_access_key'):
+    path = os.path.expanduser('~/.aws/credentials')
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    lines = ['[default]']
+    if os.path.isfile(path):
+        with open(path) as f:
+            for line in f:
+                line = line.rstrip()
+                if line and not line.startswith('['):
+                    k, _, v = line.partition('=')
+                    if k.strip() != key:
+                        lines.append(line)
+    lines.append(f'{key} = {value}')
+    with open(path, 'w') as f:
+        f.write('\n'.join(lines) + '\n')
+    print(f'✅ set {key} in ~/.aws/credentials')
+elif key in ('region', 'output'):
+    account._write_aws_config({key: value})
+    print(f'✅ set {key} = {value} in ~/.aws/config')
+else:
+    print(f'❌ unknown key: {key}')
+    sys.exit(1)
+"
+        ;;
+      get)
+        KEY="$1"
+        if [ -z "$KEY" ]; then
+          echo "usage: aws configure get <key>"
+          exit 1
+        fi
+        python3 -c "
+import sys, os
+sys.path.insert(0, '$PWD')
+from core import account
+key = '$KEY'
+if key in ('aws_access_key_id', 'aws_secret_access_key'):
+    path = os.path.expanduser('~/.aws/credentials')
+    if os.path.isfile(path):
+        with open(path) as f:
+            for line in f:
+                k, _, v = line.partition('=')
+                if k.strip() == key:
+                    print(v.strip())
+                    sys.exit(0)
+    print('')
+elif key in ('region', 'output'):
+    cfg = account._read_aws_config()
+    print(cfg.get(key, ''))
+else:
+    print(f'❌ unknown key: {key}')
+    sys.exit(1)
+"
+        ;;
+      list)
+        python3 "$PWD/lib/configure_list.py"
+        ;;
+      *)
+        echo "usage: aws configure <set|get|list> [key] [value]"
+        exit 1
+        ;;
+    esac
+    ;;
+  ce)               python ce_cli.py "$ACTION" "$@" ;;
+  logs)             python logs_cli.py "$ACTION" "$@" ;;
+  *)
+    echo "❌ aws: unknown service: $SERVICE"
+    exit 1
+    ;;
+esac
